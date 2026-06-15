@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import time
 from pathlib import Path
 
 import torch
+from tqdm import tqdm
 
 from brats_inpainting_dataloader import (
     PaperTrainingConfig,
@@ -48,13 +50,24 @@ def run_epoch(
     loss_fn: SSIM3DLoss,
     optimizer: torch.optim.Optimizer | None,
     max_batches: int,
+    epoch: int,
+    phase: str,
 ) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
     totals = {"loss": 0.0, "mae_healthy": 0.0, "ssim_loss": 0.0}
     count = 0
+    total_batches = len(dataloader)
+    if max_batches > 0:
+        total_batches = min(total_batches, max_batches)
 
-    for batch_idx, batch in enumerate(dataloader, start=1):
+    progress = tqdm(
+        enumerate(dataloader, start=1),
+        total=total_batches,
+        desc=f"epoch {epoch} {phase}",
+        dynamic_ncols=True,
+    )
+    for batch_idx, batch in progress:
         if max_batches > 0 and batch_idx > max_batches:
             break
         tensors = move_batch(batch, device)
@@ -74,10 +87,18 @@ def run_epoch(
                 loss.backward()
                 optimizer.step()
 
-        totals["loss"] += float(loss.detach().cpu())
-        totals["mae_healthy"] += float(parts["mae_healthy"].cpu())
-        totals["ssim_loss"] += float(parts["ssim_loss"].cpu())
+        loss_value = float(loss.detach().cpu())
+        mae_value = float(parts["mae_healthy"].cpu())
+        ssim_value = float(parts["ssim_loss"].cpu())
+        totals["loss"] += loss_value
+        totals["mae_healthy"] += mae_value
+        totals["ssim_loss"] += ssim_value
         count += 1
+        progress.set_postfix(
+            loss=f"{totals['loss'] / count:.4f}",
+            mae=f"{totals['mae_healthy'] / count:.4f}",
+            ssim=f"{totals['ssim_loss'] / count:.4f}",
+        )
 
     if count == 0:
         raise RuntimeError("No batches were processed.")
@@ -104,6 +125,40 @@ def save_checkpoint(
         },
         path,
     )
+
+
+def write_history(output_dir: Path, history: list[dict]) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+    csv_path = output_dir / "history.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "epoch",
+                "train_loss",
+                "train_mae_healthy",
+                "train_ssim_loss",
+                "val_loss",
+                "val_mae_healthy",
+                "val_ssim_loss",
+                "seconds",
+            ],
+        )
+        writer.writeheader()
+        for row in history:
+            writer.writerow(
+                {
+                    "epoch": row["epoch"],
+                    "train_loss": row["train"]["loss"],
+                    "train_mae_healthy": row["train"]["mae_healthy"],
+                    "train_ssim_loss": row["train"]["ssim_loss"],
+                    "val_loss": row["val"]["loss"],
+                    "val_mae_healthy": row["val"]["mae_healthy"],
+                    "val_ssim_loss": row["val"]["ssim_loss"],
+                    "seconds": row["seconds"],
+                }
+            )
 
 
 def main() -> None:
@@ -158,6 +213,8 @@ def main() -> None:
             ssim_loss,
             optimizer,
             args.max_train_batches,
+            epoch,
+            "train",
         )
         val_metrics = run_epoch(
             model,
@@ -166,6 +223,8 @@ def main() -> None:
             ssim_loss,
             optimizer=None,
             max_batches=args.max_val_batches,
+            epoch=epoch,
+            phase="val",
         )
         elapsed = time.perf_counter() - start
         row = {
@@ -175,14 +234,13 @@ def main() -> None:
             "seconds": elapsed,
         }
         history.append(row)
-        print(json.dumps(row, indent=2))
+        print(json.dumps(row, indent=2), flush=True)
 
         if val_metrics["loss"] < best_val:
             best_val = val_metrics["loss"]
             save_checkpoint(output_dir / "best_validation_loss.pt", model, optimizer, epoch, val_metrics, args)
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+        write_history(output_dir, history)
 
 
 if __name__ == "__main__":
