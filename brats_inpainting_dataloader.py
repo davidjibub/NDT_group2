@@ -17,6 +17,7 @@ from paper_unet3d import PaperUNet3D
 
 SplitName = Literal["train", "val", "test"]
 MissingVariantPolicy = Literal["available", "strict", "complete_only"]
+CacheFormat = Literal["auto", "case", "sample"]
 
 DEFAULT_HEALTHY_VARIANTS = (
     "healthy",
@@ -59,6 +60,10 @@ def safe_mask_id(mask_id: str) -> str:
 
 def sample_cache_dir(cache_root: str | Path, split: SplitName, sample: SampleRef) -> Path:
     return Path(cache_root) / split / sample.case_id / safe_mask_id(sample.healthy_mask_id)
+
+
+def case_cache_dir(cache_root: str | Path, split: SplitName, sample: SampleRef) -> Path:
+    return Path(cache_root) / split / sample.case_id
 
 
 @dataclass(frozen=True)
@@ -157,12 +162,60 @@ def build_sample_arrays(
     return {
         "x": np.ascontiguousarray(x.astype(np.float32, copy=False)),
         "target": np.ascontiguousarray(target[None, ...].astype(np.float32, copy=False)),
-        "healthy_mask": np.ascontiguousarray(healthy_mask.astype(np.float32)[None, ...]),
-        "unhealthy_mask": np.ascontiguousarray(unhealthy_mask.astype(np.float32)[None, ...]),
-        "union_mask": np.ascontiguousarray(union_mask.astype(np.float32)[None, ...]),
+        "healthy_mask": np.ascontiguousarray(healthy_mask.astype(np.uint8)[None, ...]),
+        "unhealthy_mask": np.ascontiguousarray(unhealthy_mask.astype(np.uint8)[None, ...]),
+        "union_mask": np.ascontiguousarray(union_mask.astype(np.uint8)[None, ...]),
         "case_id": sample.case_id,
         "healthy_mask_id": sample.healthy_mask_id,
         "max_intensity": max_intensity,
+    }
+
+
+def tensor_sample_from_arrays(
+    arrays: dict[str, np.ndarray | str | float],
+    case_id: str,
+    healthy_mask_id: str,
+) -> dict[str, torch.Tensor | str]:
+    x = np.asarray(arrays["x"], dtype=np.float32)
+    return {
+        "x": torch.from_numpy(x),
+        "image": torch.from_numpy(x),
+        "target": torch.from_numpy(np.asarray(arrays["target"], dtype=np.float32)),
+        "healthy_mask": torch.from_numpy(np.asarray(arrays["healthy_mask"], dtype=np.float32)),
+        "unhealthy_mask": torch.from_numpy(np.asarray(arrays["unhealthy_mask"], dtype=np.float32)),
+        "union_mask": torch.from_numpy(np.asarray(arrays["union_mask"], dtype=np.float32)),
+        "case_id": case_id,
+        "healthy_mask_id": healthy_mask_id,
+    }
+
+
+def build_sample_from_cached_case(
+    target: np.ndarray,
+    unhealthy_mask: np.ndarray,
+    healthy_mask: np.ndarray,
+    void_value: float = -1.0,
+) -> dict[str, np.ndarray]:
+    target = np.asarray(target, dtype=np.float32)
+    if target.ndim == 3:
+        target = target[None, ...]
+    healthy_mask = np.asarray(healthy_mask) > 0
+    unhealthy_mask = np.asarray(unhealthy_mask) > 0
+    if healthy_mask.ndim == 3:
+        healthy_mask = healthy_mask[None, ...]
+    if unhealthy_mask.ndim == 3:
+        unhealthy_mask = unhealthy_mask[None, ...]
+
+    healthy_mask = healthy_mask & (~unhealthy_mask)
+    union_mask = healthy_mask | unhealthy_mask
+    t1n_voided = target[0].copy()
+    t1n_voided[union_mask[0]] = float(void_value)
+    x = np.stack((t1n_voided, union_mask[0].astype(np.float32)), axis=0)
+    return {
+        "x": np.ascontiguousarray(x.astype(np.float32, copy=False)),
+        "target": np.ascontiguousarray(target.astype(np.float32, copy=False)),
+        "healthy_mask": np.ascontiguousarray(healthy_mask.astype(np.uint8)),
+        "unhealthy_mask": np.ascontiguousarray(unhealthy_mask.astype(np.uint8)),
+        "union_mask": np.ascontiguousarray(union_mask.astype(np.uint8)),
     }
 
 
@@ -198,6 +251,83 @@ def write_sample_cache(
     return output_dir
 
 
+def write_case_cache(
+    sample: SampleRef,
+    cache_root: str | Path,
+    split: SplitName,
+    crop_size: tuple[int, int, int] = (208, 208, 144),
+    void_value: float = -1.0,
+    overwrite: bool = False,
+) -> Path:
+    output_dir = case_cache_dir(cache_root, split, sample)
+    healthy_dir = output_dir / "healthy_masks"
+    target_path = output_dir / "t1n_norm_crop.npy"
+    unhealthy_path = output_dir / "unhealthy_mask.npy"
+    healthy_path = healthy_dir / f"{safe_mask_id(sample.healthy_mask_id)}.npy"
+    marker = output_dir / "meta.json"
+
+    if (
+        marker.is_file()
+        and target_path.is_file()
+        and unhealthy_path.is_file()
+        and healthy_path.is_file()
+        and not overwrite
+    ):
+        return output_dir
+
+    arrays = build_sample_arrays(sample, crop_size=crop_size, void_value=void_value)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    healthy_dir.mkdir(parents=True, exist_ok=True)
+
+    if overwrite or not target_path.is_file():
+        np.save(target_path, arrays["target"])
+    if overwrite or not unhealthy_path.is_file():
+        np.save(unhealthy_path, arrays["unhealthy_mask"].astype(np.uint8, copy=False))
+    np.save(healthy_path, arrays["healthy_mask"].astype(np.uint8, copy=False))
+
+    meta = {
+        "case_id": sample.case_id,
+        "cache_format": "case",
+        "cache_stage": "case_level_after_normalization_and_mask_cleaning",
+        "crop_size": list(crop_size),
+        "void_value": float(void_value),
+        "target_path": target_path.name,
+        "unhealthy_mask_path": unhealthy_path.name,
+        "healthy_mask_dir": healthy_dir.name,
+        "mask_dtype": "uint8",
+        "target_dtype": "float32",
+        "healthy_variants": sorted(
+            path.stem for path in healthy_dir.glob("*.npy")
+        ),
+        "max_intensity_source": "full_t1n_before_crop",
+        "max_intensity": float(arrays["max_intensity"]),
+    }
+    marker.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return output_dir
+
+
+def read_case_cache(
+    sample: SampleRef,
+    cache_root: str | Path,
+    split: SplitName,
+    void_value: float = -1.0,
+) -> dict[str, torch.Tensor | str] | None:
+    cache_dir = case_cache_dir(cache_root, split, sample)
+    target_path = cache_dir / "t1n_norm_crop.npy"
+    unhealthy_path = cache_dir / "unhealthy_mask.npy"
+    healthy_path = cache_dir / "healthy_masks" / f"{safe_mask_id(sample.healthy_mask_id)}.npy"
+    if not (target_path.is_file() and unhealthy_path.is_file() and healthy_path.is_file()):
+        return None
+
+    arrays = build_sample_from_cached_case(
+        target=np.load(target_path),
+        unhealthy_mask=np.load(unhealthy_path),
+        healthy_mask=np.load(healthy_path),
+        void_value=void_value,
+    )
+    return tensor_sample_from_arrays(arrays, sample.case_id, sample.healthy_mask_id)
+
+
 def read_sample_cache(
     sample: SampleRef,
     cache_root: str | Path,
@@ -209,16 +339,7 @@ def read_sample_cache(
         return None
 
     arrays = {path.stem: np.load(path) for path in required}
-    return {
-        "x": torch.from_numpy(np.asarray(arrays["x"])),
-        "image": torch.from_numpy(np.asarray(arrays["x"])),
-        "target": torch.from_numpy(np.asarray(arrays["target"])),
-        "healthy_mask": torch.from_numpy(np.asarray(arrays["healthy_mask"])),
-        "unhealthy_mask": torch.from_numpy(np.asarray(arrays["unhealthy_mask"])),
-        "union_mask": torch.from_numpy(np.asarray(arrays["union_mask"])),
-        "case_id": sample.case_id,
-        "healthy_mask_id": sample.healthy_mask_id,
-    }
+    return tensor_sample_from_arrays(arrays, sample.case_id, sample.healthy_mask_id)
 
 
 def read_split_case_ids(dataset_root: Path, split: SplitName) -> list[str]:
@@ -353,12 +474,14 @@ class BraTSInpaintingDataset(Dataset[dict[str, torch.Tensor | str]]):
         report_missing: bool = True,
         void_value: float = -1.0,
         cache_root: str | Path | None = None,
+        cache_format: CacheFormat = "auto",
     ) -> None:
         self.dataset_root = Path(dataset_root)
         self.split = split
         self.crop_size = crop_size
         self.void_value = float(void_value)
         self.cache_root = Path(cache_root) if cache_root is not None else None
+        self.cache_format = cache_format
         if expected_healthy_variants is None:
             expected_healthy_variants = (
                 DEFAULT_HEALTHY_VARIANTS if split == "train" else DEFAULT_EVAL_HEALTHY_VARIANTS
@@ -378,9 +501,19 @@ class BraTSInpaintingDataset(Dataset[dict[str, torch.Tensor | str]]):
     def __getitem__(self, index: int) -> dict[str, torch.Tensor | str]:
         sample = self.sample_refs[index]
         if self.cache_root is not None:
-            cached = read_sample_cache(sample, self.cache_root, self.split)
-            if cached is not None:
-                return cached
+            if self.cache_format in ("auto", "case"):
+                cached = read_case_cache(
+                    sample,
+                    self.cache_root,
+                    self.split,
+                    void_value=self.void_value,
+                )
+                if cached is not None:
+                    return cached
+            if self.cache_format in ("auto", "sample"):
+                cached = read_sample_cache(sample, self.cache_root, self.split)
+                if cached is not None:
+                    return cached
 
         arrays = build_sample_arrays(
             sample,
@@ -388,16 +521,7 @@ class BraTSInpaintingDataset(Dataset[dict[str, torch.Tensor | str]]):
             void_value=self.void_value,
         )
 
-        return {
-            "x": torch.from_numpy(arrays["x"]),
-            "image": torch.from_numpy(arrays["x"]),
-            "target": torch.from_numpy(arrays["target"]),
-            "healthy_mask": torch.from_numpy(arrays["healthy_mask"]),
-            "unhealthy_mask": torch.from_numpy(arrays["unhealthy_mask"]),
-            "union_mask": torch.from_numpy(arrays["union_mask"]),
-            "case_id": sample.case_id,
-            "healthy_mask_id": sample.healthy_mask_id,
-        }
+        return tensor_sample_from_arrays(arrays, sample.case_id, sample.healthy_mask_id)
 
 
 def create_inpainting_dataloader(
@@ -411,6 +535,7 @@ def create_inpainting_dataloader(
     missing_variant_policy: MissingVariantPolicy = "available",
     report_missing: bool = True,
     cache_root: str | Path | None = None,
+    cache_format: CacheFormat = "auto",
     persistent_workers: bool = False,
     prefetch_factor: int | None = None,
 ) -> DataLoader:
@@ -422,6 +547,7 @@ def create_inpainting_dataloader(
         missing_variant_policy=missing_variant_policy,
         report_missing=report_missing,
         cache_root=cache_root,
+        cache_format=cache_format,
     )
     if shuffle is None:
         shuffle = split == "train"
@@ -450,6 +576,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--base-channels", type=int, default=32)
     parser.add_argument("--cache-root", default=None)
+    parser.add_argument("--cache-format", choices=("auto", "case", "sample"), default="auto")
     parser.add_argument("--persistent-workers", action="store_true")
     parser.add_argument("--prefetch-factor", type=int, default=None)
     parser.add_argument(
@@ -474,6 +601,7 @@ def main() -> None:
         missing_variant_policy=args.missing_variant_policy,
         report_missing=False,
         cache_root=args.cache_root,
+        cache_format=args.cache_format,
         persistent_workers=args.persistent_workers,
         prefetch_factor=args.prefetch_factor,
     )

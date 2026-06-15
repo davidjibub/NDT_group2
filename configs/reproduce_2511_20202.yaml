@@ -41,21 +41,26 @@ data:
   input: ["t1n_voided", "union_mask"]
   target: "t1n_norm"
   cache_dir: "cache/reproduce_2511_20202"
-  cache_stage: "after_dynamic_union_mask_and_t1n_voided"
+  cache_format: "case"
+  cache_stage: "case_level_after_normalization_and_mask_cleaning"
+  mask_cache_dtype: "uint8"
 
 training:
+  baseline_type: "paper_faithful_fp32_eager"
   optimizer: "Adam"
   lr: 0.0001
   betas: [0.9, 0.999]
   max_epochs: 500
   batch_size: 1
   precision: "fp32"
-  amp_options: ["fp16", "bf16"]
   lambda_mae: 1.0
   lambda_ssim: 1.0
   loss:
     mae_region: "healthy_mask"
     ssim_region: "whole_image"
+    ssim_impl: "conv3d"
+    ssim_window_size: 3
+    ssim_data_range: 2.0
   save_policy: "best_validation_loss"
 
 validation:
@@ -65,8 +70,11 @@ validation:
 engineering:
   num_workers: 4
   pin_memory: true
-  persistent_workers: true
-  prefetch_factor: 2
-  non_blocking: true
+  persistent_workers: false
+  prefetch_factor: null
+  non_blocking: false
+  amp: false
+  gradient_checkpointing: false
+  torch_compile: false
   seed: 2026
   cross_validation: "defer_until_main_flow_runs"

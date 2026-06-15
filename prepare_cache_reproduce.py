@@ -15,6 +15,7 @@ from brats_inpainting_dataloader import (
     SampleRef,
     SplitName,
     build_sample_refs,
+    write_case_cache,
     write_sample_cache,
 )
 
@@ -38,6 +39,7 @@ def parse_args() -> argparse.Namespace:
         default="available",
     )
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--cache-format", choices=("case", "sample"), default="case")
     parser.add_argument("--case-limit", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -54,8 +56,19 @@ def expected_variants_for_split(split: SplitName) -> tuple[str, ...]:
     return DEFAULT_HEALTHY_VARIANTS if split == "train" else DEFAULT_EVAL_HEALTHY_VARIANTS
 
 
-def cache_one(payload: tuple[SampleRef, str, SplitName, tuple[int, int, int], float, bool]) -> str:
-    sample, cache_root, split, crop_size, void_value, overwrite = payload
+def cache_one(payload: tuple[SampleRef, str, SplitName, tuple[int, int, int], float, bool, str]) -> str:
+    sample, cache_root, split, crop_size, void_value, overwrite, cache_format = payload
+    if cache_format == "case":
+        return str(
+            write_case_cache(
+                sample=sample,
+                cache_root=cache_root,
+                split=split,
+                crop_size=crop_size,
+                void_value=void_value,
+                overwrite=overwrite,
+            )
+        )
     return str(
         write_sample_cache(
             sample=sample,
@@ -75,7 +88,8 @@ def build_payloads(
     missing_variant_policy: MissingVariantPolicy,
     case_limit: int,
     overwrite: bool,
-) -> tuple[list[tuple[SampleRef, str, SplitName, tuple[int, int, int], float, bool]], dict]:
+    cache_format: str,
+) -> tuple[list[tuple[SampleRef, str, SplitName, tuple[int, int, int], float, bool, str]], dict]:
     config = PaperTrainingConfig()
     sample_refs, audit = build_sample_refs(
         dataset_root=dataset_root,
@@ -97,7 +111,7 @@ def build_payloads(
         sample_refs = [sample for sample in sample_refs if sample.case_id in allowed]
 
     payloads = [
-        (sample, str(cache_root), split, config.crop_size, config.void_value, overwrite)
+        (sample, str(cache_root), split, config.crop_size, config.void_value, overwrite, cache_format)
         for sample in sample_refs
     ]
     audit_data = {
@@ -108,6 +122,8 @@ def build_payloads(
         "variant_counts": audit.variant_counts,
         "missing_case_count": len(audit.missing_by_case),
         "case_limit": case_limit,
+        "cache_format": cache_format,
+        "mask_cache_dtype": "uint8" if cache_format == "case" else "float32",
     }
     return payloads, audit_data
 
@@ -135,9 +151,10 @@ def main() -> None:
             missing_variant_policy=args.missing_variant_policy,
             case_limit=args.case_limit,
             overwrite=args.overwrite,
+            cache_format=args.cache_format,
         )
         print(
-            f"[{split}] cache samples: {len(payloads)} "
+            f"[{split}] cache format: {args.cache_format}; samples: {len(payloads)} "
             f"(complete cases: {audit_data['complete_case_count']}/{audit_data['case_count']})"
         )
         print(f"[{split}] variant counts: {audit_data['variant_counts']}")

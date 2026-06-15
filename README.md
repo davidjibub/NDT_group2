@@ -58,7 +58,8 @@ Quick smoke test:
 python brats_inpainting_dataloader.py --dataset-root BraTS_1000_200_51 --split val --batch-size 1
 ```
 
-Prepare cache after dynamic `union_mask` / `t1n_voided` generation:
+Prepare case-level cache. `t1n_norm_crop` is stored once per case, masks are
+stored as `uint8`, and `union_mask` / `t1n_voided` are rebuilt when loading:
 
 ```powershell
 python prepare_cache_reproduce.py --dataset-root BraTS_1000_200_51 --cache-root cache/reproduce_2511_20202 --split all --workers 4
@@ -68,4 +69,60 @@ Read through cache:
 
 ```powershell
 python brats_inpainting_dataloader.py --dataset-root BraTS_1000_200_51 --split val --cache-root cache/reproduce_2511_20202
+```
+
+Run a short FP32 eager training smoke test:
+
+```powershell
+python train_reproduce.py --dataset-root BraTS_1000_200_51 --cache-root cache/reproduce_2511_20202 --epochs 1 --max-train-batches 1 --max-val-batches 1 --base-channels 4
+```
+
+Benchmark one FP32 train step without changing the paper baseline:
+
+```powershell
+python benchmark_train_step.py --dataset-root BraTS_1000_200_51 --mode none --steps 1
+python benchmark_train_step.py --dataset-root BraTS_1000_200_51 --cache-root cache/reproduce_2511_20202 --mode case --steps 1
+```
+
+## Linux Server Setup
+
+Create the conda environment:
+
+```bash
+conda env create -f environment.yml
+conda activate InpaintingUnet
+```
+
+Run the end-to-end smoke test before full training:
+
+```bash
+python run_reproduction_smoke.py \
+  --dataset-root BraTS_1000_200_51 \
+  --cache-root cache/reproduce_2511_20202_smoke \
+  --output-dir runs/reproduction_smoke \
+  --base-channels 4
+```
+
+Prepare the full case-level cache:
+
+```bash
+python prepare_cache_reproduce.py \
+  --dataset-root BraTS_1000_200_51 \
+  --cache-root cache/reproduce_2511_20202 \
+  --split all \
+  --workers 4 \
+  --cache-format case
+```
+
+Launch the paper-faithful FP32 eager baseline:
+
+```bash
+python train_reproduce.py \
+  --dataset-root BraTS_1000_200_51 \
+  --cache-root cache/reproduce_2511_20202 \
+  --cache-format case \
+  --output-dir runs/reproduce_2511_20202 \
+  --epochs 500 \
+  --batch-size 1 \
+  --num-workers 4
 ```
