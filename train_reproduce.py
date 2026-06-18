@@ -31,6 +31,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--base-channels", type=int, default=32)
     parser.add_argument("--ssim-window-size", type=int, default=3)
+    parser.add_argument("--save-every-epochs", type=int, default=10)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=2026)
     return parser.parse_args()
@@ -112,6 +113,7 @@ def save_checkpoint(
     epoch: int,
     val_metrics: dict[str, float],
     args: argparse.Namespace,
+    train_metrics: dict[str, float] | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
@@ -119,6 +121,7 @@ def save_checkpoint(
             "epoch": epoch,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
+            "train_metrics": train_metrics,
             "val_metrics": val_metrics,
             "args": vars(args),
             "baseline_type": "paper_faithful_fp32_eager",
@@ -238,7 +241,26 @@ def main() -> None:
 
         if val_metrics["loss"] < best_val:
             best_val = val_metrics["loss"]
-            save_checkpoint(output_dir / "best_validation_loss.pt", model, optimizer, epoch, val_metrics, args)
+            save_checkpoint(
+                output_dir / "best_validation_loss.pt",
+                model,
+                optimizer,
+                epoch,
+                val_metrics,
+                args,
+                train_metrics=train_metrics,
+            )
+
+        if args.save_every_epochs > 0 and epoch % args.save_every_epochs == 0:
+            save_checkpoint(
+                output_dir / "checkpoints" / f"epoch_{epoch:04d}.pt",
+                model,
+                optimizer,
+                epoch,
+                val_metrics,
+                args,
+                train_metrics=train_metrics,
+            )
 
         write_history(output_dir, history)
 
